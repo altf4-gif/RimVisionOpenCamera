@@ -4,11 +4,7 @@ setlocal
 set "RVOC_ROOT=%~dp0"
 set "RVOC_PS=%TEMP%\rvoc_%RANDOM%%RANDOM%.ps1"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$l=[IO.File]::ReadAllLines('%~f0',[Text.Encoding]::UTF8); $i=[Array]::IndexOf($l,'#__PS_BEGIN__'); if($i -lt 0 -or $i -ge $l.Count-1){ exit 1 }; [IO.File]::WriteAllLines('%RVOC_PS%',$l[($i+1)..($l.Count-1)],(New-Object Text.UTF8Encoding($true)))"
-if not exist "%RVOC_PS%" (
-  echo [ERROR] Ne udalos izvlech skript iz batnika.
-  pause
-  exit /b 1
-)
+if not exist "%RVOC_PS%" ( echo [ERROR] extraction failed & pause & exit /b 1 )
 powershell -NoProfile -ExecutionPolicy Bypass -File "%RVOC_PS%"
 set "RVOC_ERR=%ERRORLEVEL%"
 del "%RVOC_PS%" >nul 2>nul
@@ -25,7 +21,6 @@ if (-not $root -or -not (Test-Path $root)) { throw "Не нашёл папку �
 Set-Location $root
 Write-Host '== RimVision Open Camera: патч + сборка + установка ==' -ForegroundColor Cyan
 
-# ---------- 1. Игра ----------
 $game = 'C:\Program Files (x86)\Steam\steamapps\common\RimWorld'
 foreach ($pf in @((Join-Path $root 'RimWorldPath.txt'), (Join-Path $root 'src\RimWorldPath.txt'))) {
     if (Test-Path $pf) {
@@ -36,13 +31,10 @@ foreach ($pf in @((Join-Path $root 'RimWorldPath.txt'), (Join-Path $root 'src\Ri
 }
 $game = $game.TrimEnd('\')
 $managed = Join-Path $game 'RimWorldWin64_Data\Managed'
-if (-not (Test-Path (Join-Path $managed 'Assembly-CSharp.dll'))) {
-    throw "RimWorld не найден: $game. Создай рядом с батником файл RimWorldPath.txt и впиши туда путь к игре."
-}
+if (-not (Test-Path (Join-Path $managed 'Assembly-CSharp.dll'))) { throw "RimWorld не найден: $game. Создай RimWorldPath.txt рядом с батником с путём к игре." }
 Write-Host "Игра: $game"
 if (Get-Process -Name 'RimWorldWin64' -ErrorAction SilentlyContinue) { throw 'Закрой RimWorld перед установкой.' }
 
-# ---------- 2. Harmony ----------
 $candidates = @()
 $modsDir = Join-Path $game 'Mods'
 if (Test-Path $modsDir) { $candidates += Get-ChildItem $modsDir -Recurse -Filter '0Harmony.dll' -ErrorAction SilentlyContinue }
@@ -53,11 +45,8 @@ $pref = @($candidates | Where-Object { $_.FullName -match '\\Current\\' })
 $pool = if ($pref.Count) { $pref } else { $candidates }
 $harmony = ($pool | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 Write-Host "Harmony: $harmony"
+if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { throw 'Не найден dotnet SDK.' }
 
-# ---------- 3. dotnet ----------
-if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { throw 'Не найден dotnet SDK. Установи .NET SDK.' }
-
-# ---------- 4. Код патча ----------
 $patchDir = Join-Path $root 'OpenCameraPatch'
 $srcDir = Join-Path $patchDir 'Source'
 New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
@@ -268,6 +257,95 @@ namespace RimVisionOpenCamera
         }
     }
 
+    internal static class KeyGuard
+    {
+        private static int _tries;
+        private static int _changed;
+        private static bool _logged;
+        private static readonly HashSet<object> _visited = new HashSet<object>();
+
+        internal static void Enforce(object settings)
+        {
+            if (_changed > 0 || _tries > 60) return;
+            _tries++;
+            try
+            {
+                _visited.Clear();
+                if (settings != null) Walk(settings, 0, null);
+                if (OpenCameraMod.Rim3D != null)
+                {
+                    foreach (var t in OpenCameraMod.SafeTypes(OpenCameraMod.Rim3D))
+                    {
+                        foreach (var fi in t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+                        {
+                            if (fi.FieldType != typeof(UnityEngine.KeyCode)) continue;
+                            var n = Norm(fi.Name);
+                            if (IsToggle(n)) { fi.SetValue(null, UnityEngine.KeyCode.O); _changed++; }
+                        }
+                    }
+                }
+                if (_changed > 0 && !_logged) { _logged = true; Log.Message(OpenCameraMod.Tag + "Toggle3D -> O (F8 zapasnoy), izmeneno: " + _changed); }
+                else if (_tries == 60 && !_logged) { _logged = true; Log.Message(OpenCameraMod.Tag + "Toggle3D binding ne nayden — ostavlyayu F8."); }
+            }
+            catch (Exception e) { if (!_logged) { _logged = true; Log.Warning(OpenCameraMod.Tag + "key: " + e.Message); } }
+        }
+
+        private static string Norm(string s) { var sb = new System.Text.StringBuilder(); foreach (var c in s) if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c)); return sb.ToString(); }
+        private static bool IsToggle(string n) { return n.Contains("toggle3d") || (n.Contains("toggle") && n.Contains("3d")); }
+
+        private static void Walk(object o, int depth, string ctx)
+        {
+            if (o == null || depth > 3) return;
+            if (o is string) return;
+            var t = o.GetType();
+            if (t.IsPrimitive || t.IsEnum) return;
+            if (!_visited.Add(o)) return;
+
+            var d = o as IDictionary;
+            if (d != null)
+            {
+                foreach (DictionaryEntry e in d) Walk(e.Value, depth + 1, e.Key as string);
+                return;
+            }
+            var en = o as IEnumerable;
+            if (en != null)
+            {
+                foreach (var it in en) Walk(it, depth + 1, ctx);
+                return;
+            }
+
+            const BindingFlags F = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            var ctxSb = new System.Text.StringBuilder(ctx ?? "");
+            foreach (var fi in t.GetFields(F))
+            {
+                if (fi.FieldType != typeof(string)) continue;
+                string s = null; try { s = fi.GetValue(o) as string; } catch { }
+                if (s != null) ctxSb.Append(" ").Append(s);
+            }
+            string context = Norm(ctxSb.ToString());
+            bool toggleCtx = IsToggle(context);
+
+            foreach (var fi in t.GetFields(F))
+            {
+                if (fi.FieldType == typeof(UnityEngine.KeyCode))
+                {
+                    var n = Norm(fi.Name);
+                    if (toggleCtx || IsToggle(n))
+                    {
+                        if (n.Contains("second") || n.Contains("alt") || n.Contains("backup") || n.EndsWith("2")) fi.SetValue(o, UnityEngine.KeyCode.F8);
+                        else fi.SetValue(o, UnityEngine.KeyCode.O);
+                        _changed++;
+                    }
+                }
+                else if (!fi.FieldType.IsPrimitive && fi.FieldType != typeof(string) && !fi.FieldType.IsEnum)
+                {
+                    object v = null; try { v = fi.GetValue(o); } catch { }
+                    Walk(v, depth + 1, ctx);
+                }
+            }
+        }
+    }
+
     internal static class SettingsGuard
     {
         private static object _settings;
@@ -280,6 +358,7 @@ namespace RimVisionOpenCamera
         internal static void Enforce()
         {
             if (_settings == null) FindSettings();
+            KeyGuard.Enforce(_settings);
             if (_settings == null) return;
             for (int i = 0; i < _forced.Count; i++)
             {
@@ -472,7 +551,6 @@ $csproj = $csproj.Replace('__UNITY_REF__', $unityRef)
 [IO.File]::WriteAllText((Join-Path $patchDir 'RimVisionOpenCamera.csproj'), $csproj, (New-Object Text.UTF8Encoding($true)))
 Write-Host 'Код патча записан. Компилирую...'
 
-# ---------- 5. Сборка ----------
 $t0 = Get-Date
 & dotnet build (Join-Path $patchDir 'RimVisionOpenCamera.csproj') -c Release -v:m --nologo "-p:GameRoot=$game" "-p:HarmonyPath=$harmony"
 if ($LASTEXITCODE -ne 0) { throw 'Компиляция не удалась — пришли текст ошибки выше, поправлю.' }
@@ -481,7 +559,6 @@ if (-not (Test-Path $dll)) { throw "Нет DLL: $dll" }
 if ((Get-Item $dll).LastWriteTime -lt $t0.AddSeconds(-10)) { throw 'DLL не обновилась — сборка не прошла?' }
 Write-Host 'Сборка OK.' -ForegroundColor Green
 
-# ---------- 6. Мод-патч ----------
 $outMod = Join-Path $root 'RimVisionOpenCamera'
 New-Item -ItemType Directory -Force -Path (Join-Path $outMod 'About'), (Join-Path $outMod 'Assemblies') | Out-Null
 $about = @'
@@ -496,13 +573,12 @@ $about = @'
     <li><packageId>papaya.rimvision</packageId><displayName>RimVision</displayName><steamWorkshopUrl>steam://url/CommunityFilePage/3815721736</steamWorkshopUrl></li>
   </modDependencies>
   <loadAfter><li>brrainz.harmony</li><li>Ludeon.RimWorld</li><li>papaya.rimvision</li></loadAfter>
-  <description>Вырезает все 3D-модели (всё рисуется 2D-спрайтами) и вид от первого лица. Остаётся только свободный полёт камеры RimVision. Клавиша O — вход/выход из 3D.</description>
+  <description>Вырезает все 3D-модели (всё 2D-спрайтами) и вид от первого лица. Остаётся только свободный полёт камеры. Клавиши O или F8 — вход/выход из 3D.</description>
 </ModMetaData>
 '@
 [IO.File]::WriteAllText((Join-Path $outMod 'About\About.xml'), $about, (New-Object Text.UTF8Encoding($true)))
 Copy-Item $dll (Join-Path $outMod 'Assemblies\RimVisionOpenCamera.dll') -Force
 
-# ---------- 7. Установка в игру ----------
 if (Test-Path (Join-Path $root 'RimVision\About\About.xml')) {
     & robocopy (Join-Path $root 'RimVision') (Join-Path $game 'Mods\RimVision') /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy RimVision: код $LASTEXITCODE" }
@@ -514,15 +590,14 @@ if (Test-Path (Join-Path $root 'RimVision\About\About.xml')) {
 if ($LASTEXITCODE -ge 8) { throw "robocopy патча: код $LASTEXITCODE" }
 Write-Host 'Мод-патч установлен в Mods\RimVisionOpenCamera.' -ForegroundColor Green
 
-# ---------- 8. Включение модов ----------
 $cfgPath = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\LocalLow\Ludeon Studios\RimWorld by Ludeon Studios\Config\ModsConfig.xml'
 if (Test-Path $cfgPath) {
     Copy-Item $cfgPath "$cfgPath.bak_rvoc" -Force
     [xml]$cfg = Get-Content -LiteralPath $cfgPath -Encoding UTF8
     $mc = $cfg.ModsConfigData
     if (-not $mc) { throw 'ModsConfig.xml повреждён?' }
-    $node = $mc.SelectSingleNode('activePackageIds')
-    if (-not $node) { $node = $cfg.CreateElement('activePackageIds'); [void]$mc.AppendChild($node) }
+    $node = $mc.SelectSingleNode('activeMods'); if (-not $node) { $node = $mc.SelectSingleNode('activePackageIds') }
+    if (-not $node) { $node = $cfg.CreateElement('activeMods'); [void]$mc.AppendChild($node) }
     $ids = @(); foreach ($n in $node.SelectNodes('li')) { $ids += $n.InnerText }
     if (-not (@($ids | Where-Object { $_ -ieq 'brrainz.harmony' }).Count)) { $ids = @('brrainz.harmony') + $ids }
     if (-not (@($ids | Where-Object { $_ -ieq 'papaya.rimvision' }).Count)) { $ids += 'papaya.rimvision' }
@@ -538,6 +613,6 @@ if (Test-Path $cfgPath) {
 
 Write-Host ''
 Write-Host '=== ГОТОВО ===' -ForegroundColor Cyan
-Write-Host 'O — открыть/закрыть 3D. Первое лицо (V) больше не включается — только свободный полёт.'
+Write-Host 'O или F8 — открыть/закрыть 3D. Первое лицо (V) не включается — только свободный полёт.'
 Write-Host 'Все постройки/животные/растения — 2D-спрайты, 3D-модели не рисуются.'
 Write-Host 'Если что-то не так — пришли Player.log (AppData\LocalLow\Ludeon Studios\RimWorld by Ludeon Studios).'

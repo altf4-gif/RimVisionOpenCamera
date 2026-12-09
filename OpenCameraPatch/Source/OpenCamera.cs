@@ -203,6 +203,95 @@ namespace RimVisionOpenCamera
         }
     }
 
+    internal static class KeyGuard
+    {
+        private static int _tries;
+        private static int _changed;
+        private static bool _logged;
+        private static readonly HashSet<object> _visited = new HashSet<object>();
+
+        internal static void Enforce(object settings)
+        {
+            if (_changed > 0 || _tries > 60) return;
+            _tries++;
+            try
+            {
+                _visited.Clear();
+                if (settings != null) Walk(settings, 0, null);
+                if (OpenCameraMod.Rim3D != null)
+                {
+                    foreach (var t in OpenCameraMod.SafeTypes(OpenCameraMod.Rim3D))
+                    {
+                        foreach (var fi in t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+                        {
+                            if (fi.FieldType != typeof(UnityEngine.KeyCode)) continue;
+                            var n = Norm(fi.Name);
+                            if (IsToggle(n)) { fi.SetValue(null, UnityEngine.KeyCode.O); _changed++; }
+                        }
+                    }
+                }
+                if (_changed > 0 && !_logged) { _logged = true; Log.Message(OpenCameraMod.Tag + "Toggle3D -> O (F8 zapasnoy), izmeneno: " + _changed); }
+                else if (_tries == 60 && !_logged) { _logged = true; Log.Message(OpenCameraMod.Tag + "Toggle3D binding ne nayden — ostavlyayu F8."); }
+            }
+            catch (Exception e) { if (!_logged) { _logged = true; Log.Warning(OpenCameraMod.Tag + "key: " + e.Message); } }
+        }
+
+        private static string Norm(string s) { var sb = new System.Text.StringBuilder(); foreach (var c in s) if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c)); return sb.ToString(); }
+        private static bool IsToggle(string n) { return n.Contains("toggle3d") || (n.Contains("toggle") && n.Contains("3d")); }
+
+        private static void Walk(object o, int depth, string ctx)
+        {
+            if (o == null || depth > 3) return;
+            if (o is string) return;
+            var t = o.GetType();
+            if (t.IsPrimitive || t.IsEnum) return;
+            if (!_visited.Add(o)) return;
+
+            var d = o as IDictionary;
+            if (d != null)
+            {
+                foreach (DictionaryEntry e in d) Walk(e.Value, depth + 1, e.Key as string);
+                return;
+            }
+            var en = o as IEnumerable;
+            if (en != null)
+            {
+                foreach (var it in en) Walk(it, depth + 1, ctx);
+                return;
+            }
+
+            const BindingFlags F = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            var ctxSb = new System.Text.StringBuilder(ctx ?? "");
+            foreach (var fi in t.GetFields(F))
+            {
+                if (fi.FieldType != typeof(string)) continue;
+                string s = null; try { s = fi.GetValue(o) as string; } catch { }
+                if (s != null) ctxSb.Append(" ").Append(s);
+            }
+            string context = Norm(ctxSb.ToString());
+            bool toggleCtx = IsToggle(context);
+
+            foreach (var fi in t.GetFields(F))
+            {
+                if (fi.FieldType == typeof(UnityEngine.KeyCode))
+                {
+                    var n = Norm(fi.Name);
+                    if (toggleCtx || IsToggle(n))
+                    {
+                        if (n.Contains("second") || n.Contains("alt") || n.Contains("backup") || n.EndsWith("2")) fi.SetValue(o, UnityEngine.KeyCode.F8);
+                        else fi.SetValue(o, UnityEngine.KeyCode.O);
+                        _changed++;
+                    }
+                }
+                else if (!fi.FieldType.IsPrimitive && fi.FieldType != typeof(string) && !fi.FieldType.IsEnum)
+                {
+                    object v = null; try { v = fi.GetValue(o); } catch { }
+                    Walk(v, depth + 1, ctx);
+                }
+            }
+        }
+    }
+
     internal static class SettingsGuard
     {
         private static object _settings;
@@ -215,6 +304,7 @@ namespace RimVisionOpenCamera
         internal static void Enforce()
         {
             if (_settings == null) FindSettings();
+            KeyGuard.Enforce(_settings);
             if (_settings == null) return;
             for (int i = 0; i < _forced.Count; i++)
             {

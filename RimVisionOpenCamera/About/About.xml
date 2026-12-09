@@ -9,5 +9,5 @@
     <li><packageId>papaya.rimvision</packageId><displayName>RimVision</displayName><steamWorkshopUrl>steam://url/CommunityFilePage/3815721736</steamWorkshopUrl></li>
   </modDependencies>
   <loadAfter><li>brrainz.harmony</li><li>Ludeon.RimWorld</li><li>papaya.rimvision</li></loadAfter>
-  <description>Вырезает все 3D-модели (всё рисуется 2D-спрайтами) и вид от первого лица. Остаётся только свободный полёт камеры RimVision. Клавиша O — вход/выход из 3D.</description>
+  <description>Вырезает все 3D-модели (всё 2D-спрайтами) и вид от первого лица. Остаётся только свободный полёт камеры. Клавиши O или F8 — вход/выход из 3D.</description>
 </ModMetaData>
