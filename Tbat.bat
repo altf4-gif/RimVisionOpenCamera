@@ -11,61 +11,67 @@ $root = Join-Path ([Environment]::GetFolderPath('Desktop')) 'RimVisionOpenCamera
 $csproj = Join-Path $root 'src\Source\RimVision\Rim3D.csproj'
 if (-not (Test-Path $csproj)) { throw "Не найден репозиторий: $root" }
 Set-Location $root
-Write-Host '=== RimVision OpenCamera #3: переводы + StaticConstructorOnStartup ==='
+$rt = Join-Path $root 'src\Source\RimVision\Runtime'
+Write-Host '=== RimVision OpenCamera #4: плоские спрайты + блок FPV ==='
 if (Get-Process -Name 'RimWorldWin64' -ErrorAction SilentlyContinue) { throw 'Закрой RimWorld.' }
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { throw 'Не найден dotnet (.NET SDK).' }
 
-# ---------- 1. Чистка DefInjected по фактическим defName джобов ----------
-$defsFile = Join-Path $root 'RimVision\Defs\JobDefs\Recovery_Rim3D.xml'
-$valid = @([regex]::Matches([IO.File]::ReadAllText($defsFile), '<defName>([^<]+)</defName>') | ForEach-Object { $_.Groups[1].Value })
-Write-Host ("Известные джобы: " + ($valid -join ', '))
-$elPat = '(?s)<([A-Za-z0-9_]+)\.[A-Za-z0-9_.]+>.*?</\1\.[A-Za-z0-9_.]+>'
-function Repair-DefInjected([string]$path) {
-    if (-not (Test-Path $path)) { return 0 }
-    $txt = [IO.File]::ReadAllText($path)
-    $ms = [regex]::Matches($txt, $elPat)
-    if ($ms.Count -eq 0) { return 0 }
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append($txt.Substring(0, $ms[0].Index))
-    $removed = 0
-    foreach ($m in $ms) {
-        if ($script:valid -contains $m.Groups[1].Value) { [void]$sb.AppendLine(); [void]$sb.Append('  ' + $m.Value) }
-        else { $removed++ }
-    }
-    $last = $ms[$ms.Count - 1]
-    [void]$sb.Append($txt.Substring($last.Index + $last.Length))
-    [IO.File]::WriteAllText($path, $sb.ToString())
-    return $removed
-}
-foreach ($base in @((Join-Path $root 'src\Mods\RimVision'), (Join-Path $root 'RimVision'))) {
-    foreach ($lang in @('English','Russian')) {
-        $p = Join-Path $base "Languages\$lang\DefInjected\JobDef\Rim3D.xml"
-        $n = Repair-DefInjected $p
-        if ($n -gt 0) { Write-Host "$lang : удалено мёртвых записей: $n ($p)" }
-    }
+# ---------- A. Глушим ВСЕ фабрики моделей в OptionalModels.cs ----------
+$f = Join-Path $rt 'Rendering\Models\OptionalModels.cs'
+$t = [IO.File]::ReadAllText($f)
+if ($t.Contains('OpenCamera flat sprites')) { Write-Host 'A: уже применён.' }
+else {
+    $pat = '(?m)^([ \t]*)((?:(?:internal|public|private|protected)\s+)?(?:static\s+)?OptionalModelLibrary\.Model\s+[A-Za-z0-9_]+\s*\([^)]*\)\s*\{)'
+    $n = [regex]::Matches($t, $pat).Count
+    if ($n -eq 0) { throw 'A: не нашёл фабрики моделей - исходник изменился.' }
+    $t = [regex]::Replace($t, $pat, ('$1$2' + "`n" + '$1    return null; // OpenCamera flat sprites'))
+    [IO.File]::WriteAllText($f, $t)
+    Write-Host "A: заглушено фабрик моделей: $n (модели больше не строятся, остаётся плоский спрайт)."
 }
 
-# ---------- 2. Атрибут StaticConstructorOnStartup для MapView ----------
-$marker = '[StaticConstructorOnStartup]'
-$patched = $false
-foreach ($rel in @('src\Source\RimVision\Runtime\Core\Rim3DPreview.cs',
-                   'src\Source\RimVision\Runtime\Rendering\World\ChunkMeshReuse.cs')) {
-    $f = Join-Path $root $rel
-    if (-not (Test-Path $f)) { continue }
-    $t = [IO.File]::ReadAllText($f)
-    if ($t.Contains($marker)) { $patched = $true; break }
-    if ($t -match 'class\s+MapView\b') {
-        $t2 = [regex]::Replace($t, '(?m)^(\s*)((?:public\s+)?(?:sealed\s+)?partial\s+class\s+MapView\b)', ('$1' + $marker + "`n" + '$1$2'), 1)
-        if ($t2 -ne $t) {
-            [IO.File]::WriteAllText($f, $t2)
-            Write-Host "Атрибут добавлен: $rel"
-            $patched = $true; break
+# ---------- B. Блок входа в вид от первого лица ----------
+$f = Join-Path $rt 'Control\PawnControl.cs'
+$t = [IO.File]::ReadAllText($f)
+if ($t.Contains('OpenCamera no FPV')) { Write-Host 'B: уже применён.' }
+else {
+    $pat = '(?m)^([ \t]*)((?:(?:internal|public|private)\s+)?static\s+bool\s+Eligible\s*\([^)]*\)\s*\{)'
+    if ([regex]::Matches($t, $pat).Count -ge 1) {
+        $t = [regex]::Replace($t, $pat, ('$1$2' + "`n" + '$1    return false; // OpenCamera no FPV'))
+        [IO.File]::WriteAllText($f, $t)
+        Write-Host 'B: PawnControl.Eligible = false - прямое управление/FPV заблокированы.'
+    } else { Write-Host 'B: ВНИМАНИЕ - Eligible не найдена, FPV добью следующим батником по дампу.' }
+}
+
+# ---------- C. Дамп точных мест для добивания (камни-код + переключатель вида) ----------
+$sb = New-Object System.Text.StringBuilder
+function Dump([string]$rel, [string]$pattern, [int]$ctx) {
+    $p = Join-Path $rt $rel
+    if (-not (Test-Path $p)) { return }
+    $lines = Get-Content $p
+    [void]$sb.AppendLine('==================== ' + $rel + ' ====================')
+    $printed = @{}
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match $pattern) {
+            $from = [Math]::Max(0, $i - $ctx); $to = [Math]::Min($lines.Count - 1, $i + $ctx)
+            for ($j = $from; $j -le $to; $j++) {
+                if ($printed.ContainsKey($j)) { continue }
+                $printed[$j] = $true
+                [void]$sb.AppendLine(('{0,5}: {1}' -f ($j + 1), $lines[$j]))
+            }
+            [void]$sb.AppendLine('----------------------------------------')
         }
     }
 }
-if (-not $patched) { Write-Host 'ВНИМАНИЕ: не нашёл, куда повесить атрибут MapView - пропустил.' }
+Dump 'Core\Rim3DPreview.cs' 'DrawStaticThing' 60
+Dump 'Rendering\Models\GeneratedBuildings.cs' 'Chunk|Blocks|Rock|rock|Boulder' 40
+Dump 'Rendering\Models\VisualVolumes.cs' 'Chunk|Blocks|Rock|rock|Boulder' 40
+Dump 'Control\ViewInput.cs' 'FirstPerson|KeyCode\.V|ToggleView' 40
+Dump 'Control\ViewBindings.cs' 'FirstPerson|KeyCode\.V|ToggleView' 40
+$out = Join-Path $root 'flat_dump.txt'
+Set-Content -LiteralPath $out -Value $sb.ToString() -Encoding UTF8
+Write-Host "C: дамп для следующего патча: $out"
 
-# ---------- 3. Игра + Harmony ----------
+# ---------- D. Игра + Harmony + сборка + установка ----------
 $game = 'C:\Program Files (x86)\Steam\steamapps\common\RimWorld'
 $pathFile = Join-Path $root 'src\RimWorldPath.txt'
 if (Test-Path $pathFile) { $l = (Get-Content $pathFile | Select-Object -First 1).Trim(); if ($l) { $game = $l } }
@@ -78,11 +84,9 @@ if (Test-Path $ws) { $candidates += Get-ChildItem $ws -Recurse -Filter 0Harmony.
 if ($candidates.Count -eq 0) { throw 'Не найден 0Harmony.dll (Workshop id 2009463077).' }
 $pref = @($candidates | Where-Object { $_.FullName -match '\\Current\\' })
 $harmony = (( $(if ($pref.Count) { $pref } else { $candidates }) ) | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-
-# ---------- 4. Компиляция + установка ----------
 $t0 = Get-Date
 & dotnet build $csproj -c Release -v:m "-p:GameRoot=$game" "-p:HarmonyPath=$harmony"
-if ($LASTEXITCODE -ne 0) { throw 'Компиляция не удалась.' }
+if ($LASTEXITCODE -ne 0) { throw 'Компиляция не удалась - пришли текст ошибки, поправлю патч.' }
 $fresh = Get-ChildItem (Join-Path $root 'src') -Recurse -Filter 'Recovery.Rim3D.dll' -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -ge $t0.AddSeconds(-10) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $fresh) { throw 'Свежая DLL не найдена.' }
@@ -91,5 +95,6 @@ $dst = Join-Path $game 'Mods\RimVision'
 & robocopy (Join-Path $root 'RimVision') $dst /E /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "Ошибка установки: $LASTEXITCODE" }
 Write-Host ''
-Write-Host '=== ГОТОВО === Мод обновлён в Mods\RimVision.'
-Write-Host 'Проверь: в новом логе не должно быть "Translation data ... 9 errors" и предупреждения про MapView.'
+Write-Host '=== ГОТОВО === Мод обновлён.'
+Write-Host 'Проверь в игре: камни/мебель плоские, V/вход в FPV не работает.'
+Write-Host 'Если камни ВСЁ ЕЩЁ объёмные - пришли flat_dump.txt, следующим батником вырежу их код точно.'

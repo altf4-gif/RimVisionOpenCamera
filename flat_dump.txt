@@ -1,0 +1,867 @@
+﻿==================== Core\Rim3DPreview.cs ====================
+  560:             _spatialProvider = API.RimVisionSpatial.Resolve(map);
+  561:             _lastAutoGenerateBuildings = Rim3DSettings.Current.AutoGenerateBuildings;
+  562:             home = new Vector3(map.Size.x * .5f, 0, map.Size.z * .5f);
+  563:             var colonists = map.mapPawns.FreeColonistsSpawned;
+  564:             if (colonists.Count > 0)
+  565:             {
+  566:                 home = Vector3.zero;
+  567:                 foreach (var pawn in colonists) home += new Vector3(pawn.Position.x + .5f, 0, pawn.Position.z + .5f);
+  568:                 home /= colonists.Count;
+  569:             }
+  570:             _viewCamera.SetFocus(home);
+  571:             _viewInput.ResetMousePosition();
+  572:             var hidden = NewMaterial(Texture2D.whiteTexture, new Color(.32f, .33f, .36f), true); // OpenCamera fog tone
+  573:             hidden.SetFloat("_Ground", 1);
+  574:             hiddenGround = hidden;
+  575:             var terrainCells = terrainScratch = new Material[map.Size.x, map.Size.z];
+  576:             ModHooks.Rim3DMeshChanged += OnMapMeshChanged;
+  577:             map.GetComponent<RoofStyles>().Changed += MarkNeighbors;
+  578:             ModHooks.Rim3DThingChanged += OnThingChanged;
+  579:             ModHooks.Rim3DPawnChanged += OnPawnChanged;
+  580:             if (!_visualLayer) LightningStrikePatch.Struck += OnLightningStrike;
+  581:             for (int z = 0; z < map.Size.z; z++)
+  582:             {
+  583:                 for (int x = 0; x < map.Size.x; x++)
+  584:                 {
+  585:                     var cell = new IntVec3(x, 0, z);
+  586:                     Material material = hidden;
+  587:                     if (!map.fogGrid.IsFogged(cell))
+  588:                     {
+  589:                         var terrain = map.terrainGrid.TerrainAt(cell);
+  590:                         if (terrain == null || terrain.dontRender) continue;
+  591:                         if (!terrainMaterials.TryGetValue(terrain, out material))
+  592:                         {
+  593:                             material = NewTerrainMaterial(terrain);
+  594:                             terrainMaterials.Add(terrain, material);
+  595:                         }
+  596:                     }
+  597:                     terrainCells[x, z] = material;
+  598:                     TerrainCount++;
+  599:                 }
+  600:                 yield return null;
+  601:             }
+  602:             for (int z = 0; z < map.Size.z; z += ChunkSize)
+  603:             for (int x = 0; x < map.Size.x; x += ChunkSize)
+  604:             {
+  605:                 var key = new Vector2Int(x / ChunkSize, z / ChunkSize);
+  606:                 BuildTerrain(terrainCells, key);
+  607:                 BuildRoofs(key);
+  608:                 FlushBuildBatches();
+  609:                 yield return null;
+  610:             }
+  611:             var things = new List<Thing>(map.listerThings.AllThings).ToArray();
+  612:             for (int i = 0; i < things.Length; i++)
+  613:             {
+  614:                 var thing = things[i];
+  615:                 if (thing.Spawned && thing.Map == map)
+  616:                 {
+  617:                     TrackActivityThing(thing);
+  618:                     TrackFireThing(thing);
+  619:                     CountThing(thing, ChunkKey(thing.TrueCenter()));
+  620:                     DrawStaticThing(thing);
+  621:                 }
+  622:                 if ((i & 63) == 63) yield return null;
+  623:             }
+  624:             var pendingChunks = new List<Vector2Int>(batches.Keys);
+  625:             foreach (var key in pendingChunks)
+  626:             {
+  627:                 geometryParent = ChunkRoot(key).transform;
+  628:                 foreach (var entry in batches[key])
+  629:                     CreateMesh(entry.Key, entry.Value, "Map chunk " + key.x + "," + key.y);
+  630:                 batches.Remove(key);
+  631:                 geometryParent = null;
+  632:                 yield return null;
+  633:             }
+  634:             foreach (var key in new List<Vector2Int>(chunkRoots.Keys))
+  635:             {
+  636:                 geometryParent = chunkRoots[key].transform;
+  637:                 try { _objectPresentation.FinishModelChunk(key); }
+  638:                 finally { geometryParent = null; }
+  639:                 _worldGeometry.RebuildWallDamage(key);
+  640:                 yield return null;
+  641:             }
+  642:             foreach (var pawn in map.mapPawns.AllPawnsSpawned) OnPawnChanged(pawn);
+  643:             foreach (var thing in map.listerThings.AllThings)
+  644:                 if (thing is Corpse corpse && corpse.InnerPawn != null) OnPawnChanged(corpse.InnerPawn);
+  645:             UpdatePawnAppearances();
+  646:             _built = true;
+  647:             if (!_visualLayer) PositionCamera();
+  648:             OpenApiExtensions();
+  649:         }
+  650: 
+  651:         void FlushBuildBatches()
+  652:         {
+  653:             foreach (var chunk in batches)
+  654:             {
+  655:                 geometryParent = ChunkRoot(chunk.Key).transform;
+  656:                 foreach (var entry in chunk.Value)
+  657:                     CreateMesh(entry.Key, entry.Value, "Map chunk " + chunk.Key.x + "," + chunk.Key.y);
+  658:             }
+  659:             batches.Clear();
+  660:             geometryParent = null;
+  661:         }
+  662: 
+  663:         static Vector2Int ChunkKey(Vector3 position) => new Vector2Int(
+  664:             Mathf.FloorToInt(position.x / ChunkSize), Mathf.FloorToInt(position.z / ChunkSize));
+  665:         GameObject ChunkRoot(Vector2Int key) => _worldGeometry.ChunkRoot(key);
+  666: 
+  667:         void RemoveMovingShadows(Transform owner) => _worldGeometry.RemoveMovingShadows(owner);
+  668: 
+  669:         void UpdateProjectedShadowBounds(Renderer source, Renderer shadow) => _worldGeometry.UpdateProjectedShadowBounds(source, shadow);
+  670: 
+  671:         static class ViewShaderIds
+  672:         {
+  673:             public static readonly int Ambient = Shader.PropertyToID("_Rim3DAmbientColor");
+  674:             public static readonly int SunColor = Shader.PropertyToID("_Rim3DSunColor");
+  675:             public static readonly int SunDirection = Shader.PropertyToID("_Rim3DSunDirection");
+  676:             public static readonly int RoofMask = Shader.PropertyToID("_Rim3DRoofMask");
+  677:             public static readonly int GameLightMap = Shader.PropertyToID("_Rim3DGameLightMap");
+  678:             public static readonly int ModelLightPositions = Shader.PropertyToID("_Rim3DModelLightPositions");
+  679:             public static readonly int GroundY = Shader.PropertyToID("_Rim3DMapGroundY");
+  680:             public static readonly int MapSize = Shader.PropertyToID("_Rim3DRoofMapSize");
+----------------------------------------
+  753:                 if (_mountainRoofTypes != null && _mountainRoofTypes[cell.x, cell.z] != mountainType)
+  754:                 {
+  755:                     _mountainRoofTypes[cell.x, cell.z] = mountainType;
+  756:                     _mountainVertices = null;
+  757:                     _mountainOccluders.Clear();
+  758:                     _nextMountainLodUpdate = 0;
+  759:                     foreach (var key in chunkRoots.Keys) dirtyChunks.Add(key);
+  760:                 }
+  761:             }
+  762:             if ((flags & ((ulong)MapMeshFlagDefOf.Terrain | (ulong)MapMeshFlagDefOf.FogOfWar)) != 0)
+  763:             {
+  764:                 // Diagonal shore underlays also depend on this cell, including across chunks.
+  765:                 MarkCell(cell + new IntVec3(-1, 0, -1)); MarkCell(cell + new IntVec3(1, 0, -1));
+  766:                 MarkCell(cell + new IntVec3(-1, 0, 1)); MarkCell(cell + new IntVec3(1, 0, 1));
+  767:             }
+  768:         }
+  769:         void OnThingChanged(Map changedMap, Thing thing)
+  770:         {
+  771:             if (changedMap == map && (thing.Destroyed || !thing.Spawned)) _gameLighting.RemoveModelLight(thing.thingIDNumber);
+  772:             if (changedMap == map)
+  773:             {
+  774: #if UNITY_EDITOR
+  775:                 if (thing.def.category == ThingCategory.Building) editorBuildingNamesDirty = true;
+  776: #endif
+  777:                 TrackActivityThing(thing);
+  778:                 TrackFireThing(thing);
+  779:                 if (thing is Pawn pawn) OnPawnChanged(pawn);
+  780:                 if (thing is Corpse corpse && corpse.InnerPawn != null) OnPawnChanged(corpse.InnerPawn);
+  781:             }
+  782:             if (changedMap != map || thing is Pawn || thing.def.graphicData == null) return;
+  783:             var category = thing.def.category;
+  784:             if (category != ThingCategory.Building && category != ThingCategory.Plant && category != ThingCategory.Item && category != ThingCategory.Filth &&
+  785:                 !(thing is Blueprint) && !(thing is Frame)) return;
+  786:             dirtyChunks.Add(ChunkKey(thing.TrueCenter()));
+  787:             foreach (var cell in thing.OccupiedRect()) MarkNeighbors(cell);
+  788:         }
+  789:         void CountThing(Thing thing, Vector2Int key) => _worldGeometry.CountThing(thing, key);
+  790: 
+  791: 
+  792:         void UpdateWorldGeometry()
+  793:         {
+  794:             _objectPresentation.UpdateModelDetail();
+  795:             _worldGeometry.UpdateWorldGeometry();
+  796:         }
+  797:         void RebuildChunk(Vector2Int key) => _worldGeometry.RebuildChunk(key);
+  798:         internal static bool IsGroundSpot(ThingDef def)
+  799:         {
+  800:             // Ground markers use the game's floor layer and have no physical body.
+  801:             return def != null && def.defName != "Grave" && def.category == ThingCategory.Building &&
+  802:                 (def.defName == "Ideogram" ||
+  803:                  def.altitudeLayer == AltitudeLayer.FloorEmplacement || def.altitudeLayer == AltitudeLayer.Floor);
+  804:         }
+  805: 
+  806:         internal static bool IsConduit(BuildableDef def)
+  807:         {
+  808:             return def is ThingDef thingDef && thingDef.building != null && thingDef.building.isPowerConduit;
+  809:         }
+  810: 
+  811:         int ConduitLinks(IntVec3 position, Graphic_Linked graphic = null, Thing thing = null) => _worldGeometry.ConduitLinks(position, graphic, thing);
+  812: 
+  813:         void DrawStaticThing(Thing thing) => _worldGeometry.DrawStaticThing(thing);
+  814: 
+  815:         void DrawFallbackBuilding(Graphic graphic, Material source, Vector3 center, Rot4 rotation) => _worldGeometry.DrawFallbackBuilding(graphic, source, center, rotation);
+  816: 
+  817:         readonly Dictionary<Mesh, Geometry> graphicSurfaceMeshes = new Dictionary<Mesh, Geometry>();
+  818:         void AppendGroundSpotSurface(Geometry target, Graphic graphic, ThingDef def, Rot4 rotation, Vector3 center, float height) => _worldGeometry.AppendGroundSpotSurface(target, graphic, def, rotation, center, height);
+  819: 
+  820:         void AppendGraphicSurface(Geometry target, Graphic graphic, Rot4 rotation, Vector3 center, float height) => _worldGeometry.AppendGraphicSurface(target, graphic, rotation, center, height);
+  821: 
+  822:         Material NewMaterial(Texture texture, Color color, bool opaque) => _worldGeometry.NewMaterial(texture, color, opaque);
+  823:         readonly Dictionary<Material, float> bottomPadding = new Dictionary<Material, float>();
+  824:         readonly Dictionary<Material, float> visibleSpriteHeights = new Dictionary<Material, float>();
+  825:         readonly Dictionary<Material, byte[]> spriteMasks = new Dictionary<Material, byte[]>();
+  826:         float BottomPadding(Material material) => _worldGeometry.BottomPadding(material);
+  827:         Material ConvertMaterial(Material source, bool opaque) => _worldGeometry.ConvertMaterial(source, opaque);
+  828: 
+  829: 
+  830:         Material LinkedBuildingMaterial(Material source) => _worldGeometry.LinkedBuildingMaterial(source);
+  831:         bool SolidNeighbor(IntVec3 cell) => _worldGeometry.SolidNeighbor(cell);
+  832: 
+  833:         Material ItemMaterial(Material source) => _worldGeometry.ItemMaterial(source);
+  834:         Material PlantMaterial(Material source) => _worldGeometry.PlantMaterial(source);
+  835:         static byte MountainRoofType(RoofDef roof)
+  836:         {
+  837:             return roof == null || !roof.isNatural ? (byte)0 : roof.isThickRoof ? (byte)2 : (byte)1;
+  838:         }
+  839:         void BuildMountainVertices() => _worldGeometry.BuildMountainVertices();
+  840:         void BuildMountainRockTypes() => _worldGeometry.BuildMountainRockTypes();
+  841:         void RegisterMountainTerrain(ThingDef rock, string suffix) => _worldGeometry.RegisterMountainTerrain(rock, suffix);
+  842:         Material MountainRockMaterial(IntVec3 cell, Material fallback) => _worldGeometry.MountainRockMaterial(cell, fallback);
+  843:         Material NaturalRockMaterial(Material source, bool resource) => _worldGeometry.NaturalRockMaterial(source, resource);
+  844:         static void MountainTriangle(Geometry geometry, Vector3 a, Vector3 b, Vector3 c)
+  845:         {
+  846:             var cross = Vector3.Cross(b - a, c - a);
+  847:             if (cross.sqrMagnitude < 1e-10f) return;
+  848:             int start = geometry.Vertices.Count;
+  849:             var normal = cross.normalized;
+  850:             geometry.Vertices.Add(a); geometry.Vertices.Add(b); geometry.Vertices.Add(c);
+  851:             for (int i = 0; i < 3; i++)
+  852:             {
+  853:                 geometry.Normals.Add(normal);
+  854:                 geometry.CardCenters.Add(Vector3.zero);
+  855:                 geometry.Uvs.Add(Vector2.zero);
+  856:             }
+  857:             geometry.Indices.Add(start); geometry.Indices.Add(start + 1); geometry.Indices.Add(start + 2);
+  858:         }
+  859:         static void MountainFace(Geometry geometry, Vector3 a, Vector3 b, Vector3 c, Vector3 d)
+  860:         {
+  861:             MountainTriangle(geometry, a, b, c);
+  862:             MountainTriangle(geometry, a, c, d);
+  863:         }
+  864:         void BuildMountainRoof(IntVec3 cell, Material material) => _worldGeometry.BuildMountainRoof(cell, material);
+  865:         void BuildMountainRoofBoundary(Geometry geometry, IntVec3 cell) => _worldGeometry.BuildMountainRoofBoundary(geometry, cell);
+  866:         sealed class MountainLod
+  867:         {
+  868:             public MeshFilter Filter;
+  869:             public MeshRenderer Renderer;
+  870:             public Mesh Detailed, Medium, Distant, Extreme;
+  871:             public Bounds Bounds;
+  872:             public int Level;
+  873:         }
+----------------------------------------
+ 1529:                     _view.RebuildChunk(key);
+ 1530:                     _geometryBudgetTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+ 1531:                 } while (_view.dirtyChunks.Count > 0 && _geometryBudgetTicks < budget);
+ 1532:                 UpdateWallDamage();
+ 1533:             }
+ 1534: 
+ 1535:             internal void RebuildChunk(Vector2Int key)
+ 1536:             {
+ 1537:                 ForgetWallDamage(key);
+ 1538:                 _view._objectPresentation.InvalidateModelChunk(key);
+ 1539:                 if (_view.chunkRoots.TryGetValue(key, out var oldRoot))
+ 1540:                 {
+ 1541:                     _view.ReleaseMountainLods(oldRoot.transform);
+ 1542:                     _view.CollectChunkMeshes(oldRoot); var removedDoors = new List<Building_Door>();
+ 1543:                     foreach (var entry in _view.doors) if (entry.Value.IsChildOf(oldRoot.transform)) removedDoors.Add(entry.Key);
+ 1544:                     foreach (var door in removedDoors) _view.doors.Remove(door);
+ 1545:                     _view.RemoveMovingShadows(oldRoot.transform);
+ 1546:                     var oldMeshes = new HashSet<Mesh>();
+ 1547:                     foreach (var filter in oldRoot.GetComponentsInChildren<MeshFilter>(true)) oldMeshes.Add(filter.sharedMesh);
+ 1548:                     oldRoot.SetActive(false);
+ 1549:                     UnityEngine.Object.Destroy(oldRoot);
+ 1550:                     _view.chunkRoots.Remove(key);
+ 1551:                     foreach (var mesh in oldMeshes) { _view.meshes.Remove(mesh); UnityEngine.Object.Destroy(mesh); }
+ 1552:                 }
+ 1553:                 _view.geometryParent = _view.ChunkRoot(key).transform; _chunkReuseDestination = _view.geometryParent;
+ 1554:                 try
+ 1555:                 {
+ 1556:                     int startX = key.x * ChunkSize, startZ = key.y * ChunkSize;
+ 1557:                     for (int z = startZ; z < Mathf.Min(startZ + ChunkSize, _view.map.Size.z); z++)
+ 1558:                     for (int x = startX; x < Mathf.Min(startX + ChunkSize, _view.map.Size.x); x++)
+ 1559:                     {
+ 1560:                         var cell = new IntVec3(x,0,z);
+ 1561:                         Material material = _view.hiddenGround;
+ 1562:                         if (!_view.map.fogGrid.IsFogged(cell))
+ 1563:                         {
+ 1564:                             var terrain = _view.map.terrainGrid.TerrainAt(cell);
+ 1565:                             if (terrain == null || terrain.dontRender) { _view.terrainScratch[x,z] = null; continue; }
+ 1566:                             if (!_view.terrainMaterials.TryGetValue(terrain, out material))
+ 1567:                             {
+ 1568:                                 material = _view.NewTerrainMaterial(terrain);
+ 1569:                                 _view.terrainMaterials.Add(terrain, material);
+ 1570:                             }
+ 1571:                         }
+ 1572:                         _view.terrainScratch[x,z] = material;
+ 1573:                     }
+ 1574:                     _view.BuildTerrain(_view.terrainScratch, key);
+ 1575:                     _view.BuildRoofs(key);
+ 1576:                     if (_chunkCounts.TryGetValue(key, out var previousCount))
+ 1577:                     {
+ 1578:                         _view.CubeCount -= previousCount.x; _view.PlantCount -= previousCount.y;
+ 1579:                         _chunkCounts.Remove(key);
+ 1580:                     }
+ 1581:                     _chunkThings.Clear();
+ 1582:                     // Read only the affected cells, never the whole map's object list.
+ 1583:                     for (int z = startZ; z < Mathf.Min(startZ + ChunkSize, _view.map.Size.z); z++)
+ 1584:                     for (int x = startX; x < Mathf.Min(startX + ChunkSize, _view.map.Size.x); x++)
+ 1585:                     foreach (var thing in _view.map.thingGrid.ThingsListAt(new IntVec3(x, 0, z)))
+ 1586:                     {
+ 1587:                         if (thing is Pawn || !_chunkThings.Add(thing) || ChunkKey(thing.TrueCenter()) != key) continue;
+ 1588:                         _view.CountThing(thing, key);
+ 1589:                         _view.DrawStaticThing(thing);
+ 1590:                     }
+ 1591:                     _chunkThings.Clear();
+ 1592:                     _view.geometryParent = _view.ChunkRoot(key).transform; _chunkReuseDestination = _view.geometryParent;
+ 1593:                     if (_view.batches.TryGetValue(key, out var chunk))
+ 1594:                     {
+ 1595:                         foreach (var entry in chunk) _view.CreateMesh(entry.Key, entry.Value, "Map chunk " + key.x + "," + key.y);
+ 1596:                         _view.batches.Remove(key);
+ 1597:                     }
+ 1598:                     _view._objectPresentation.FinishModelChunk(key);
+ 1599:                 }
+ 1600:                 finally { _view.geometryParent = null; _view.FinishChunkReuse(); }
+ 1601:                 RebuildWallDamage(key);
+ 1602:             }
+ 1603: 
+ 1604:             internal int ConduitLinks(IntVec3 position, Graphic_Linked graphic = null, Thing thing = null)
+ 1605:             {
+ 1606:                 int links = 0;
+ 1607:                 for (int d = 0; d < 4; d++)
+ 1608:                 {
+ 1609:                     // Keep the native atlas direction order and transmitter linking rules.
+ 1610:                     var cell = position + GenAdj.CardinalDirections[d];
+ 1611:                     if (!cell.InBounds(_view.map)) continue;
+ 1612:                     bool connected = graphic != null && thing != null
+ 1613:                         ? graphic.ShouldLinkWith(cell, thing)
+ 1614:                         : _view.map.powerNetGrid.TransmittedPowerNetAt(cell) != null;
+ 1615:                     if (!connected && thing == null)
+ 1616:                         foreach (var neighbor in _view.map.thingGrid.ThingsListAt(cell))
+ 1617:                             if ((neighbor is Blueprint || neighbor is Frame) && IsConduit(neighbor.def.entityDefToBuild))
+ 1618:                             { connected = true; break; }
+ 1619:                     if (connected) links |= 1 << d;
+ 1620:                 }
+ 1621:                 return links;
+ 1622:             }
+ 1623: 
+ 1624:             internal void DrawStaticThing(Thing thing)
+ 1625:             {
+ 1626:                     if (!_view.DrawSpatialThing(thing)) return;
+ 1627:                     if (_view._objectPresentation.ReplaceApiModel(thing)) return;
+ 1628:                     if (thing is Corpse) return;
+ 1629:                     if (_view.workIngredientCards.ContainsKey(thing)) return;
+ 1630:                     if (thing is Skyfaller) return;
+ 1631:                     if (thing is Blueprint || thing is Frame) { _view.DrawConstructionPlan(thing); return; }
+ 1632:                     if (!thing.Spawned || _view.map.fogGrid.IsFogged(thing.Position) || thing is Pawn || thing.def.graphicData == null) return;
+ 1633:                     if (thing.def.category == ThingCategory.Filth) { _view.DrawFilth(thing); return; }
+ 1634:                     if (thing.def.category != ThingCategory.Building && thing.def.category != ThingCategory.Plant && thing.def.category != ThingCategory.Item) return;
+ 1635:                     bool conduit = IsConduit(thing.def);
+ 1636:                     if (conduit && (thing.def.defName == "HiddenConduit" || thing.def.graphicData.color.a <= 0)) return;
+ 1637:                     var graphic = thing.Graphic;
+ 1638:                     if (graphic == null) return;
+ 1639:                     var source = graphic is Graphic_Linked linked
+ 1640:                         ? MaterialAtlasPool.SubMaterialFromAtlas(linked.SubGraphic.MatSingleFor(thing),
+ 1641:                             (LinkDirections)(conduit ? _view.ConduitLinks(thing.Position, linked, thing) : 15))
+ 1642:                         : graphic.MatAt(thing.Rotation, thing);
+ 1643:                     if (source == null || source.mainTexture == null || source.mainTexture == BaseContent.BadTex) return;
+ 1644:                     var center = thing.TrueCenter();
+ 1645:                     center.y = thing.def.category == ThingCategory.Item
+ 1646:                         ? _view.GroundThingSurfaceHeight(center) + _view._objectPresentation.GroundItemHeightOffset(thing) : 0;
+ 1647:                     _view.geometryParent = _view.ChunkRoot(ChunkKey(center)).transform;
+ 1648:                     if (conduit)
+ 1649:                     {
+----------------------------------------
+ 1650:                         // One ground quad; the atlas supplies straights, corners and junctions.
+ 1651:                         _view.Batch(_view.ConvertMaterial(source, false), center).FloorCard(center + Vector3.up * .018f, 1, 1);
+ 1652:                         return;
+ 1653:                     }
+ 1654:                     if (IsGroundSpot(thing.def))
+ 1655:                     {
+ 1656:                         var groundModel = _view.ThingModel(thing, graphic);
+ 1657:                         if (groundModel?.GroundCutout != null &&
+ 1658:                             _view.TryDrawOptionalModel(thing, graphic, center, selectedModel: groundModel)) return;
+ 1659:                         _view.AppendGraphicSurface(_view.Batch(_view.ItemMaterial(source), center), graphic, thing.Rotation, center, .025f);
+ 1660:                         return;
+ 1661:                     }
+ 1662:                     if (IsWallTorch(thing))
+ 1663:                     {
+ 1664:                         if (!_view.TryDrawOptionalModel(thing, graphic, center)) _view.DrawWallTorch(thing, center);
+ 1665:                         return;
+ 1666:                     }
+ 1667:                     if (thing.def.defName == "Vent") { _view.DrawVent(thing, source, center); return; }
+ 1668:                     if (IsDropPod(thing))
+ 1669:                     {
+ 1670:                         if (!_view.TryDrawOptionalModel(thing, graphic, center)) _view.DrawLandedPod(source, center);
+ 1671:                         return;
+ 1672:                     }
+ 1673:                     if (thing.def.defName == "NatureShrine_Large" &&
+ 1674:                         thing.Stuff?.stuffProps?.categories?.Contains(StuffCategoryDefOf.Woody) == true)
+ 1675:                     {
+ 1676:                         var treeMaterial = _view.PlantMaterial(source);
+ 1677:                         float treeHeight = Mathf.Clamp(graphic.drawSize.y * 2f, 3f, 7f);
+ 1678:                         _view.Batch(treeMaterial, center).Upright(center - Vector3.up * (treeHeight * _view.BottomPadding(treeMaterial)),
+ 1679:                             Mathf.Clamp(graphic.drawSize.x * 1.5f, 2f, 5f), treeHeight, false);
+ 1680:                         return;
+ 1681:                     }
+ 1682:                     if (!(thing is Building_Door) && _view.TryDrawOptionalModel(thing, graphic, center)) return;
+ 1683:                     if (thing.def.category == ThingCategory.Building)
+ 1684:                     {
+----------------------------------------
+==================== Rendering\Models\GeneratedBuildings.cs ====================
+  282:             internal float SurfaceHeight(Vector3 position) => Mathf.Max(SurfaceHeight(Top, position), SurfaceHeight(Body, position));
+  283: 
+  284:             static float SurfaceHeight(Geometry geometry, Vector3 position)
+  285:             {
+  286:                 float height = 0;
+  287:                 for (int i = 0; i < geometry.Indices.Count; i += 3)
+  288:                 {
+  289:                     int index = geometry.Indices[i];
+  290:                     if (geometry.Normals[index].y <= 0) continue;
+  291:                     var a = geometry.Vertices[index];
+  292:                     var b = geometry.Vertices[geometry.Indices[i + 1]] - a;
+  293:                     var c = geometry.Vertices[geometry.Indices[i + 2]] - a;
+  294:                     float determinant = b.x * c.z - c.x * b.z;
+  295:                     if (Mathf.Abs(determinant) < .0000001f) continue;
+  296:                     var offset = position - a;
+  297:                     float u = (offset.x * c.z - c.x * offset.z) / determinant;
+  298:                     float v = (b.x * offset.z - offset.x * b.z) / determinant;
+  299:                     if (u >= -.001f && v >= -.001f && u + v <= 1.001f)
+  300:                         height = Mathf.Max(height, a.y + b.y * u + c.y * v);
+  301:                 }
+  302:                 return height;
+  303:             }
+  304:         }
+  305: 
+  306:         readonly ObjectPresentation _objectPresentation;
+  307: 
+  308:         sealed partial class ObjectPresentation
+  309:         {
+  310:             readonly MapView _view;
+  311: 
+  312:             internal ObjectPresentation(MapView view)
+  313:             {
+  314:                 _view = view;
+  315:             }
+  316: 
+  317:             internal void UpdateGeneratedBuildingSettings()
+  318:             {
+  319:                 bool enabled = Rim3DSettings.Current.AutoGenerateBuildings;
+  320:                 if (_view._lastAutoGenerateBuildings == enabled) return;
+  321:                 _view._lastAutoGenerateBuildings = enabled;
+  322:                 foreach (var key in _view.chunkRoots.Keys) _view.dirtyChunks.Add(key);
+  323:             }
+  324: 
+  325:             internal Color32[] ReadGeneratedBuildingPixels(Material material)
+  326:             {
+  327:                 if (_view._generatedBuildingPixels.TryGetValue(material, out var cached)) return cached;
+  328:                 var previous = RenderTexture.active;
+  329:                 RenderTexture sample = null;
+  330:                 Texture2D pixels = null;
+  331:                 Color32[] colors = null;
+  332:                 try
+  333:                 {
+  334:                     sample = RenderTexture.GetTemporary(64, 80, 0, RenderTextureFormat.ARGB32);
+  335:                     Graphics.Blit(material.mainTexture, sample, material.mainTextureScale, material.mainTextureOffset);
+  336:                     RenderTexture.active = sample;
+  337:                     pixels = new Texture2D(64, 80, TextureFormat.RGBA32, false);
+  338:                     pixels.ReadPixels(new Rect(0, 0, 64, 80), 0, 0, false);
+  339:                     colors = pixels.GetPixels32();
+  340:                 }
+  341:                 catch (Exception error) { Log.Warning("RimVision generated building: " + error.Message); }
+  342:                 finally
+  343:                 {
+  344:                     RenderTexture.active = previous;
+  345:                     if (sample != null) RenderTexture.ReleaseTemporary(sample);
+  346:                     if (pixels != null) UnityEngine.Object.Destroy(pixels);
+  347:                 }
+  348:                 _view._generatedBuildingPixels.Add(material, colors);
+  349:                 return colors;
+  350:             }
+  351: 
+  352:             internal GeneratedBuilding GetGeneratedBuilding(Thing thing, Graphic graphic, Material source)
+  353:             {
+  354:                 if (!Rim3DSettings.Current.AutoGenerateBuildings || thing.def.category != ThingCategory.Building ||
+  355:                     thing is Building_Door || graphic is Graphic_Linked || IsGroundSpot(thing.def) ||
+  356:                     IsConduit(thing.def) || IsWallTorch(thing) || IsDropPod(thing) ||
+  357:                     thing.def.defName == "Vent" || thing.def.defName == "NatureShrine_Large" ||
+  358:                     !HasGeneratedBuildingBody(thing) || source == null || source.mainTexture == null ||
+  359:                     source.mainTexture == BaseContent.BadTex) return null;
+  360:                 var mesh = graphic.MeshAt(thing.Rotation);
+  361:                 if (mesh == null || !mesh.isReadable) return null;
+  362:                 var key = (thing.def, source, mesh);
+----------------------------------------
+==================== Rendering\Models\VisualVolumes.cs ====================
+    1: using System;
+    2: using System.Collections.Generic;
+    3: using RimWorld;
+    4: using UnityEngine;
+    5: using Verse;
+    6: 
+    7: namespace Recovery.Rim3D
+    8: {
+    9:     public sealed partial class MapView
+   10:     {
+   11:         readonly Dictionary<Material, Material> chunkMaterials = new Dictionary<Material, Material>();
+   12:         readonly Dictionary<Skyfaller, GameObject> dropPods = new Dictionary<Skyfaller, GameObject>();
+   13:         readonly List<Skyfaller> expiredDropPods = new List<Skyfaller>();
+   14: 
+   15:         static readonly Geometry RockVolume = RoundedVolume(
+   16:             new[] { .02f, .18f, .43f, .54f }, new[] { .38f, .48f, .29f, .08f }, true);
+   17:         static readonly Geometry PodVolume = RoundedVolume(
+   18:             new[] { 0f, .16f, 1.05f, 1.38f }, new[] { .24f, .44f, .36f, .10f }, false);
+   19:         static readonly Geometry PodSurface = PodArtwork();
+   20: 
+   21:         static bool IsDropPod(Thing thing) => thing.def.graphicData?.texPath != null &&
+   22:             thing.def.graphicData.texPath.StartsWith("Things/Special/DropPod", StringComparison.OrdinalIgnoreCase);
+   23: 
+   24:         // Shared, closed low-poly bodies. Each ring contributes only eight faces.
+   25:         static Geometry RoundedVolume(float[] heights, float[] radii, bool irregular)
+   26:         {
+   27:             var geometry = new Geometry();
+   28:             var rings = new Vector3[heights.Length, 8];
+   29:             for (int r = 0; r < heights.Length; r++)
+   30:             for (int i = 0; i < 8; i++)
+   31:             {
+   32:                 float angle = i * Mathf.PI / 4;
+   33:                 float radius = radii[r] * (irregular ? 1 + .12f * Mathf.Sin(i * 2.7f + r) : 1);
+   34:                 rings[r, i] = new Vector3(Mathf.Cos(angle) * radius, heights[r], Mathf.Sin(angle) * radius);
+   35:             }
+   36:             for (int r = 0; r < heights.Length - 1; r++)
+   37:             for (int i = 0; i < 8; i++)
+   38:             {
+   39:                 int next = (i + 1) % 8;
+   40:                 var a = rings[r, i]; var b = rings[r + 1, i];
+   41:                 var c = rings[r + 1, next]; var d = rings[r, next];
+   42:                 geometry.Quad(a, b, c, d, Vector3.Cross(b - a, c - a).normalized,
+   43:                     new Vector2(i / 8f, r / 3f), new Vector2(i / 8f, (r + 1) / 3f),
+   44:                     new Vector2((i + 1) / 8f, (r + 1) / 3f), new Vector2((i + 1) / 8f, r / 3f));
+   45:             }
+   46:             for (int i = 0; i < 8; i++)
+   47:             {
+   48:                 int next = (i + 1) % 8, top = heights.Length - 1;
+   49:                 var center = Vector3.up * heights[top];
+   50:                 geometry.Quad(center, rings[top, next], rings[top, i], center, Vector3.up,
+   51:                     Vector2.one * .5f, Vector2.zero, Vector2.one, Vector2.one * .5f);
+----------------------------------------
+   52:                 geometry.Quad(Vector3.up * heights[0], rings[0, i], rings[0, next], Vector3.up * heights[0], Vector3.down,
+   53:                     Vector2.one * .5f, Vector2.zero, Vector2.one, Vector2.one * .5f);
+   54:             }
+   55:             return geometry;
+----------------------------------------
+   64:             var geometry = new Geometry();
+   65:             // Physical hatch and reinforcing ribs; no whole-pod sprite over the hull.
+   66:             geometry.Box(new Vector3(0, .26f, -.365f), new Vector3(.40f, .72f, .045f), new Rect(0, 0, 1, 1));
+   67:             foreach (float x in new[] { -.27f, .27f })
+   68:                 geometry.Box(new Vector3(x, .17f, -.23f), new Vector3(.04f, .85f, .06f), new Rect(0, 0, 1, 1));
+   69:             return geometry;
+   70:         }
+   71: 
+   72:         Material PodDetailMaterial() => _objectPresentation.PodDetailMaterial();
+   73: 
+   74:         void DrawLandedPod(Material source, Vector3 center) => _objectPresentation.DrawLandedPod(source, center);
+   75: 
+   76:         void TrackDropPod(Thing thing) => _objectPresentation.TrackDropPod(thing);
+   77: 
+   78:         void UpdateDropPods() => _objectPresentation.UpdateDropPods();
+   79: 
+   80:         readonly Dictionary<Skyfaller, GameObject> pendingPodObjects = new Dictionary<Skyfaller, GameObject>();
+   81: 
+   82:         void DrawVent(Thing vent, Material source, Vector3 center) => _objectPresentation.DrawVent(vent, source, center);
+   83: 
+   84:         sealed partial class ObjectPresentation
+   85:         {
+   86:             Material _podShell, _podDetails;
+   87: 
+   88:             internal float GroundItemHeightOffset(Thing thing)
+   89:             {
+   90:                 uint order = unchecked((uint)thing.thingIDNumber * 2654435761u);
+   91:                 int rank = 0;
+   92:                 foreach (var other in _view.map.thingGrid.ThingsListAt(thing.Position))
+   93:                 {
+   94:                     if (other == thing || other.def.category != ThingCategory.Item || other is Corpse) continue;
+   95:                     uint otherOrder = unchecked((uint)other.thingIDNumber * 2654435761u);
+   96:                     if (otherOrder < order) rank++;
+   97:                 }
+   98:                 int cellSlot = (thing.Position.x % 3 + thing.Position.z % 3 * 3) * 5 % 9;
+   99:                 return (rank * 9 + cellSlot) * .001f;
+  100:             }
+  101: 
+  102:             internal void DrawItemVolume(Thing thing, Material source, Vector3 center, float width, float depth)
+  103:             {
+  104:                 if (thing.def.graphicData.texPath?.IndexOf("/Chunk/ChunkStone", StringComparison.OrdinalIgnoreCase) >= 0)
+  105:                 {
+  106:                     if (!_view.chunkMaterials.TryGetValue(source, out var material))
+  107:                     {
+  108:                         material = _view.NewMaterial(ModAssets.LoadTexture("textures/terrain/surfaces/RoughHewnRock") ?? Texture2D.whiteTexture,
+  109:                             source.HasProperty("_Color") ? source.GetColor("_Color") : thing.DrawColor, true);
+  110:                         material.SetFloat("_SurfaceTile", 1);
+  111:                         _view.chunkMaterials.Add(source, material);
+  112:                     }
+  113:                     _view.Batch(material, center).Append(RockVolume, center, Quaternion.Euler(0, thing.thingIDNumber % 360, 0));
+  114:                     return;
+  115:                 }
+  116:                 // Reuse the cached silhouette extrusion for all remaining item sprites.
+  117:                 // Transparent padding stays empty, and each stack still joins its chunk batch.
+  118:                 var sprite = _view.ConvertMaterial(source, false);
+  119:                 float halfThickness = Mathf.Min(width * .065f, depth * .09f);
+  120:                 _view.Batch(_view.WeaponVolumeMaterial(sprite), center).Append(_view.WeaponVolume(sprite, width, depth, false),
+  121:                     center + Vector3.up * (halfThickness + .015f), Quaternion.Euler(90, 0, 0));
+  122:             }
+  123: 
+  124:             internal Material PodShellMaterial()
+  125:             {
+  126:                 if (_podShell == null) _podShell = _view.NewMaterial(Texture2D.whiteTexture, new Color(.36f, .40f, .43f), true);
+  127:                 return _podShell;
+  128:             }
+  129: 
+  130:             internal Material PodDetailMaterial()
+  131:             {
+  132:                 if (_podDetails == null) _podDetails = _view.NewMaterial(Texture2D.whiteTexture, new Color(.15f, .19f, .21f), true);
+  133:                 return _podDetails;
+  134:             }
+  135: 
+  136:             internal void DrawLandedPod(Material source, Vector3 center)
+  137:             {
+  138:                 _view.Batch(_view.PodShellMaterial(), center).Append(PodVolume, center, Quaternion.identity);
+  139:                 _view.Batch(_view.PodDetailMaterial(), center).Append(PodSurface, center, Quaternion.identity);
+  140:             }
+  141: 
+  142:             internal void TrackDropPod(Thing thing)
+  143:             {
+  144:                 // Notifications may precede SpawnSetup, so create the mesh on the next update.
+----------------------------------------
+  145:                 if (thing is Skyfaller falling && IsDropPod(thing) && !_view.dropPods.ContainsKey(falling))
+  146:                     _view.dropPods.Add(falling, null);
+----------------------------------------
+  147:             }
+  148: 
+----------------------------------------
+  149:             internal void UpdateDropPods()
+  150:             {
+  151:                 _view.expiredDropPods.Clear();
+----------------------------------------
+  152:                 foreach (var entry in _view.dropPods)
+  153:                 {
+----------------------------------------
+  154:                     var pod = entry.Key;
+  155:                     if (pod.Destroyed || !pod.Spawned || pod.Map != _view.map) { _view.expiredDropPods.Add(pod); continue; }
+  156:                     var obj = entry.Value;
+  157:                     if (obj == null)
+----------------------------------------
+==================== Control\ViewInput.cs ====================
+    1: using System;
+    2: using UnityEngine;
+    3: 
+    4: namespace Recovery.Rim3D
+    5: {
+    6:     public sealed partial class MapView
+    7:     {
+    8:         readonly ViewInput _viewInput = new ViewInput();
+    9: 
+   10:         public void HandleMouseEvent(Event current)
+   11:         {
+   12:             if (_viewInput.HandleMouseEvent(this, current)) PositionCamera();
+   13:         }
+   14: 
+   15:         sealed partial class ViewInput
+   16:         {
+   17:             Vector3 _previousMouse;
+   18:             int _lastAxisLookFrame = -10;
+   19:             int _lastVirtualLookFrame = -10;
+   20:             bool _mouseAxesAvailable = true;
+   21: 
+   22:             internal bool SneakHeld => ViewBindings.Held(ViewAction.Sneak);
+   23:             internal bool SprintHeld => ViewBindings.Held(ViewAction.Sprint);
+   24: 
+   25:             internal bool TogglePlansRequested(bool typing) => !typing && ViewBindings.Pressed(ViewAction.Plans);
+   26: 
+   27:             internal bool TogglePerspectiveRequested(bool typing) => !typing && ViewBindings.Pressed(ViewAction.Perspective);
+   28: 
+   29:             internal bool ToggleAccelerationRequested(MapView view, bool typing) =>
+   30:                 view.FirstPerson && !typing && !view.constructionMenu && !view.actionMenu && !view.statusMenu && ViewBindings.Pressed(ViewAction.Acceleration);
+   31: 
+   32:             internal bool NextPawnRequested(MapView view, bool typing) =>
+   33:                 !typing && !view.constructionMenu && !view.actionMenu && !view.statusMenu && ViewBindings.Pressed(ViewAction.NextPawn);
+   34: 
+   35:             internal void ReadMovement(bool typing, out float dx, out float dz)
+   36:             {
+   37:                 dx = typing ? 0 : Mathf.Clamp((ViewBindings.Held(ViewAction.Right) ? 1 : 0) - (ViewBindings.Held(ViewAction.Left) ? 1 : 0) + ControlAxis(API.RimVisionControlAxis.MoveX), -1, 1);
+   38:                 dz = typing ? 0 : Mathf.Clamp((ViewBindings.Held(ViewAction.Forward) ? 1 : 0) - (ViewBindings.Held(ViewAction.Backward) ? 1 : 0) + ControlAxis(API.RimVisionControlAxis.MoveZ), -1, 1);
+   39:             }
+   40: 
+   41:             internal void ResetMousePosition() => _previousMouse = Input.mousePosition;
+   42: 
+   43:             static float LookSensitivity(MapView view)
+   44:             {
+   45:                 var settings = Rim3DSettings.Current;
+   46:                 float zoomFactor = view.FirstPerson && view.camera != null
+   47:                     ? Mathf.Clamp01(Mathf.Tan(view.camera.fieldOfView * .5f * Mathf.Deg2Rad) /
+   48:                         Mathf.Tan(settings.FieldOfView * .5f * Mathf.Deg2Rad)) : 1;
+   49:                 return settings.MouseSensitivity * zoomFactor * (view._viewCamera.HasFrame ? view._viewCamera.Frame.LookSensitivity : 1);
+   50:             }
+   51: 
+   52:             static float LookVertical(MapView view) => LookSensitivity(view) * (Rim3DSettings.Current.InvertMouseY ? -1 : 1);
+   53: 
+   54:             internal void UpdateLook(MapView view, bool typing)
+   55:             {
+   56:                 if (view.ApiInputBlocked(API.RimVisionInputChannels.Look) || view._viewCamera.HasFrame && !view._viewCamera.Frame.AllowLook) { ResetMousePosition(); return; }
+   57:                 if (_lastVirtualLookFrame != Time.frameCount && !typing && Application.isFocused && !view.controller.InputBlocked &&
+   58:                     !view.cameraFlight && !view.MortarAiming && !view.FallPresentationActive && (!view.FirstPerson || view.CanCaptureMouse && view.mouseCaptured))
+   59:                 {
+   60:                     _lastVirtualLookFrame = Time.frameCount;
+   61:                     float delta = Mathf.Min(Time.unscaledDeltaTime, .1f);
+   62:                     view._viewCamera.AddYaw(ControlAxis(API.RimVisionControlAxis.LookYaw) * delta);
+   63:                     view._viewCamera.AddPitch(ControlAxis(API.RimVisionControlAxis.LookPitch) * delta,
+   64:                         view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.x : -75, view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.y : 75);
+   65:                 }
+   66:                 if (view.FirstPerson && !view.controller.InputBlocked && view.mouseCaptured && Time.frameCount != view.mouseCaptureFrame)
+   67:                 {
+   68:                     if (NativeMouse.Available)
+   69:                     {
+   70:                         if (NativeMouse.Read(out var delta))
+----------------------------------------
+   71:                         {
+   72:                             if (view.ConsumedApiAxis(API.RimVisionAxisSource.MouseX)) delta.x = 0;
+   73:                             if (view.ConsumedApiAxis(API.RimVisionAxisSource.MouseY)) delta.y = 0;
+   74:                             _lastAxisLookFrame = Time.frameCount;
+   75:                             view._viewCamera.AddYaw(delta.x * .25f * LookSensitivity(view));
+   76:                             view._viewCamera.AddPitch(delta.y * .2f * LookVertical(view), view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.x : -75, view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.y : 75);
+   77:                         }
+   78:                     }
+   79:                     else if (_mouseAxesAvailable)
+   80:                     {
+   81:                         try
+   82:                         {
+   83:                             float mouseX = view.ConsumedApiAxis(API.RimVisionAxisSource.MouseX) ? 0 : Input.GetAxisRaw("RimVision Mouse X");
+   84:                             float mouseY = view.ConsumedApiAxis(API.RimVisionAxisSource.MouseY) ? 0 : Input.GetAxisRaw("RimVision Mouse Y");
+   85:                             if (Mathf.Abs(mouseX) + Mathf.Abs(mouseY) > .00001f)
+   86:                             {
+----------------------------------------
+   87:                                 _lastAxisLookFrame = Time.frameCount;
+   88:                                 view._viewCamera.AddYaw(mouseX * 2.5f * LookSensitivity(view));
+   89:                                 view._viewCamera.SubtractPitch(mouseY * 2f * LookVertical(view), view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.x : -75, view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.y : 75);
+   90:                             }
+   91:                         }
+   92:                         catch (ArgumentException)
+   93:                         {
+   94:                             // An already-open editor may retain the old input settings.
+   95:                             // Use relative GUI motion until the settings are reloaded.
+   96:                             _mouseAxesAvailable = false;
+   97:                         }
+   98:                     }
+----------------------------------------
+   99:                 }
+  100:                 else if (view._orders?.Active != true && (!view.FirstPerson || !view.controller.InputBlocked) && !typing && ViewBindings.MouseHeld(1) && (!view.FirstPerson ||
+  101:                     (!view.constructionMenu && !view.actionMenu && !view.statusMenu && !view.ExternalInputBlocked)))
+  102:                 {
+  103:                     var delta = ViewBindings.MouseDown(1) ? Vector3.zero : Input.mousePosition - _previousMouse;
+  104:                     if (view.ConsumedApiAxis(API.RimVisionAxisSource.MouseX)) delta.x = 0;
+  105:                     if (view.ConsumedApiAxis(API.RimVisionAxisSource.MouseY)) delta.y = 0;
+  106:                     view._viewCamera.AddYaw(delta.x * .25f * LookSensitivity(view));
+----------------------------------------
+  107:                     view._viewCamera.SubtractPitch(delta.y * .2f * LookVertical(view), view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.x : view.FirstPerson ? -75 : 20, view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.y : view.FirstPerson ? 75 : 80);
+  108:                 }
+  109:                 _previousMouse = Input.mousePosition;
+  110:             }
+  111: 
+  112:             internal void UpdateOverviewZoom(MapView view, bool typing)
+  113:             {
+  114:                 if (view.ApiInputBlocked(API.RimVisionInputChannels.Look) || view._viewCamera.HasFrame && !view._viewCamera.Frame.AllowZoom) return;
+  115:                 view._viewCamera.Zoom((view.ConsumedApiAxis(API.RimVisionAxisSource.ScrollY) ? 0 : Input.mouseScrollDelta.y) + ControlAxis(API.RimVisionControlAxis.Zoom));
+  116:                 if (!view.FirstPerson && !typing && ViewBindings.Pressed(ViewAction.ResetCamera)) view._viewCamera.ResetOverview(view.home);
+  117:             }
+  118: 
+  119:             internal bool HandleMouseEvent(MapView view, Event current)
+  120:             {
+  121:                 if (view.ApiInputBlocked(API.RimVisionInputChannels.Look) || view._viewCamera.HasFrame && !view._viewCamera.Frame.AllowLook || view.MortarAiming || view.cameraFlight || view.controller.InputBlocked || NativeMouse.Available || view.FallPresentationActive || !view.FirstPerson || !view.mouseCaptured || (_mouseAxesAvailable && Time.frameCount - _lastAxisLookFrame <= 1) ||
+  122:                     Time.frameCount == view.mouseCaptureFrame) return false;
+  123:                 if (current.type != EventType.MouseMove && current.type != EventType.MouseDrag) return false;
+  124:                 view._viewCamera.AddYaw((view.ConsumedApiAxis(API.RimVisionAxisSource.MouseX) ? 0 : current.delta.x) * .25f * LookSensitivity(view));
+  125:                 view._viewCamera.AddPitch((view.ConsumedApiAxis(API.RimVisionAxisSource.MouseY) ? 0 : current.delta.y) * .2f * LookVertical(view), view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.x : -75, view._viewCamera.HasFrame ? view._viewCamera.Frame.PitchLimits.y : 75);
+  126:                 return true;
+  127:             }
+  128:         }
+  129:     }
+  130: }
+----------------------------------------
+----------------------------------------
+----------------------------------------
+----------------------------------------
+==================== Control\ViewBindings.cs ====================
+   17:         Cursor,
+   18:         Toggle3D,
+   19:         Perspective,
+   20:         NextPawn,
+   21:         Plans,
+   22:         Acceleration,
+   23:         ResetCamera,
+   24:         Interact,
+   25:         CancelAction,
+   26:         Combat,
+   27:         RotateOrSwap,
+   28:         Store,
+   29:         Drop,
+   30:         UseItem,
+   31:         ItemActions,
+   32:         NextTarget,
+   33:         Construction,
+   34:         Character,
+   35:         Pause,
+   36:         CancelPlan,
+   37:         FireMode,
+   38:         Compass,
+   39:         Orders,
+   40:         Ascend,
+   41:         Descend,
+   42:     }
+   43: 
+   44:     internal static class ViewBindings
+   45:     {
+   46:         internal static readonly ViewAction[] Actions = (ViewAction[])Enum.GetValues(typeof(ViewAction));
+   47:         internal static readonly KeyCode[] Defaults =
+   48:         {
+   49:             KeyCode.W,
+   50:             KeyCode.S,
+   51:             KeyCode.A,
+   52:             KeyCode.D,
+   53:             KeyCode.LeftShift,
+   54:             KeyCode.LeftControl,
+   55:             KeyCode.LeftAlt,
+   56:             KeyCode.O,
+   57:             KeyCode.V,
+   58:             KeyCode.N,
+   59:             KeyCode.P,
+   60:             KeyCode.X,
+   61:             KeyCode.Home,
+   62:             KeyCode.E,
+   63:             KeyCode.Q,
+   64:             KeyCode.F,
+   65:             KeyCode.R,
+   66:             KeyCode.Z,
+   67:             KeyCode.G,
+   68:             KeyCode.T,
+   69:             KeyCode.Y,
+   70:             KeyCode.C,
+   71:             KeyCode.B,
+   72:             KeyCode.Tab,
+   73:             KeyCode.Space,
+   74:             KeyCode.Delete,
+   75:             KeyCode.H,
+   76:             KeyCode.M,
+   77:             KeyCode.J,
+   78:             KeyCode.PageUp,
+   79:             KeyCode.PageDown,
+   80:         };
+   81: 
+   82:         internal static KeyCode DefaultSecondary(ViewAction action) =>
+   83:             action == ViewAction.Sprint ? KeyCode.RightShift :
+   84:             action == ViewAction.Sneak ? KeyCode.RightControl :
+   85:             action == ViewAction.Cursor ? KeyCode.RightAlt : KeyCode.None;
+   86: 
+   87:         internal static bool Matches(ViewAction action, KeyCode key) => key != KeyCode.None && !Blocked(action) && ActiveView?.ConsumedApiKey(key) != true &&
+   88:             (Rim3DSettings.Current.Binding(action, false) == key || Rim3DSettings.Current.Binding(action, true) == key);
+   89: 
+   90:         internal static bool Held(ViewAction action) => !Blocked(action) &&
+   91:             (HeldKey(Rim3DSettings.Current.Binding(action, false)) || HeldKey(Rim3DSettings.Current.Binding(action, true)));
+   92: 
+   93:         internal static bool Pressed(ViewAction action) => !Blocked(action) &&
+   94:             (DownKey(Rim3DSettings.Current.Binding(action, false)) || DownKey(Rim3DSettings.Current.Binding(action, true)));
+   95: 
+   96:         internal static bool Released(ViewAction action) => !Held(action) &&
+   97:             (UpKey(Rim3DSettings.Current.Binding(action, false)) || UpKey(Rim3DSettings.Current.Binding(action, true)));
+----------------------------------------
+
