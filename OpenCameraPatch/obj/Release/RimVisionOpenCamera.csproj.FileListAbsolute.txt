@@ -1,0 +1,5 @@
+C:\Users\Влад\Desktop\RimVisionOpenCamera\OpenCameraPatch\obj\Release\RimVisionOpenCamera.csproj.AssemblyReference.cache
+C:\Users\Влад\Desktop\RimVisionOpenCamera\OpenCameraPatch\obj\Release\RimVisionOpenCamera.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\Влад\Desktop\RimVisionOpenCamera\OpenCameraPatch\obj\Release\RimVisionOpenCamera.csproj.CoreCompileInputs.cache
+C:\Users\Влад\Desktop\RimVisionOpenCamera\OpenCameraPatch\bin\RimVisionOpenCamera.dll
+C:\Users\Влад\Desktop\RimVisionOpenCamera\OpenCameraPatch\obj\Release\RimVisionOpenCamera.dll

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -30,6 +30,7 @@ namespace Recovery.Rim3D
 
         public Rim3DMod(ModContentPack content) : base(content)
         {
+            return; // OpenCamera: 3D and camera fully cut
 #if UNITY_EDITOR
             // The editor bootstrap already owns initialization when the mod is disabled.
             if (content == null) return;

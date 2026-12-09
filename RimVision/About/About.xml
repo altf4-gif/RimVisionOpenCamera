@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <ModMetaData>
   <name>RimVision</name>
   <author>Papaya</author>
@@ -7,7 +7,7 @@
   <modDependencies><li><packageId>brrainz.harmony</packageId><displayName>Harmony</displayName><steamWorkshopUrl>steam://url/CommunityFilePage/2009463077</steamWorkshopUrl></li></modDependencies>
   <loadAfter><li>brrainz.harmony</li><li>Ludeon.RimWorld</li></loadAfter>
   <description><![CDATA[
-v0.0.5.1
+v0.0.6.0-opencamera
 
 RIMVISION
 

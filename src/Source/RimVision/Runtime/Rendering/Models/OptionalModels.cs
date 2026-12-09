@@ -322,7 +322,6 @@ namespace Recovery.Rim3D
 
             internal OptionalModelLibrary.Model ConstructionModel(BuildableDef def, string path = null)
             {
-                return null; // OpenCamera flat sprites
                 if (!(def is ThingDef thingDef) || thingDef.IsDoor || IsGroundSpot(thingDef) || IsConduit(thingDef)) return null;
                 if (_view.optionalModels == null) _view.optionalModels = OptionalModelLibrary.Load();
                 return _view.optionalModels.Find(thingDef.defName, path ?? thingDef.graphicData?.texPath)
@@ -348,7 +347,6 @@ namespace Recovery.Rim3D
 
             internal OptionalModelLibrary.Model ThingModel(Thing thing, Graphic graphic)
             {
-                return null; // OpenCamera flat sprites
                 if (_view.optionalModels == null) _view.optionalModels = OptionalModelLibrary.Load();
                 var imageGraphic = graphic is Graphic_Linked linked ? linked.SubGraphic : graphic;
                 var model = _view.optionalModels.Find(thing.def.defName, graphic.path);
