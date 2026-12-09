@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using RimWorld;
 using RimWorld.Planet;
@@ -375,6 +375,8 @@ namespace Recovery.Rim3D
         public void DisposeView() { View?.Dispose(); View = null; RestoreSpeed(); }
     }
 
+    [StaticConstructorOnStartup]
+
     public sealed partial class MapView : IDisposable
     {
         const int Layer = 29;
@@ -567,7 +569,7 @@ namespace Recovery.Rim3D
             }
             _viewCamera.SetFocus(home);
             _viewInput.ResetMousePosition();
-            var hidden = NewMaterial(Texture2D.whiteTexture, new Color(.11f, .13f, .15f), true);
+            var hidden = NewMaterial(Texture2D.whiteTexture, new Color(.32f, .33f, .36f), true); // OpenCamera fog tone
             hidden.SetFloat("_Ground", 1);
             hiddenGround = hidden;
             var terrainCells = terrainScratch = new Material[map.Size.x, map.Size.z];
@@ -1502,20 +1504,32 @@ namespace Recovery.Rim3D
                     foreach (var chunk in _view.chunkRoots.Keys) _view.dirtyChunks.Add(chunk);
                 }
                 // No polling: notifications coalesce into one rebuild per affected chunk.
+                // OpenCamera geometry budget: several chunks per frame, camera-near first.
                 if (_view.dirtyChunks.Count == 0) { UpdateWallDamage(); return; }
                 if (_geometryBudgetFrame != Time.frameCount)
                 {
                     _geometryBudgetFrame = Time.frameCount;
                     _geometryBudgetTicks = 0;
                 }
-                if (_geometryBudgetTicks >= System.Diagnostics.Stopwatch.Frequency / 500) return;
-                long started = System.Diagnostics.Stopwatch.GetTimestamp();
-                Vector2Int key;
-                using (var iterator = _view.dirtyChunks.GetEnumerator()) { iterator.MoveNext(); key = iterator.Current; }
-                _view.dirtyChunks.Remove(key);
-                _view.RebuildChunk(key);
+                long budget = System.Diagnostics.Stopwatch.Frequency * 8 / 1000;
+                if (_geometryBudgetTicks >= budget) return;
+                var camPos = _view.CameraMapPosition;
+                do
+                {
+                    Vector2Int key = default; float best = float.MaxValue;
+                    foreach (var candidate in _view.dirtyChunks)
+                    {
+                        float dx = candidate.x * ChunkSize + ChunkSize * .5f - camPos.x;
+                        float dz = candidate.y * ChunkSize + ChunkSize * .5f - camPos.z;
+                        float dist = dx * dx + dz * dz;
+                        if (dist < best) { best = dist; key = candidate; }
+                    }
+                    _view.dirtyChunks.Remove(key);
+                    long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                    _view.RebuildChunk(key);
+                    _geometryBudgetTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                } while (_view.dirtyChunks.Count > 0 && _geometryBudgetTicks < budget);
                 UpdateWallDamage();
-                _geometryBudgetTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
             }
 
             internal void RebuildChunk(Vector2Int key)
